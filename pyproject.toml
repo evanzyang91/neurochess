@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neurochess"
+version = "0.1.0"
+description = "Transformer policy/value network + batched MCTS chess engine"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "numpy>=1.26",
+    "chess>=1.10",
+    "zstandard>=0.22",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+neurochess-uci = "neurochess.uci:main"
+neurochess-train = "neurochess.train:main"
+
+[tool.setuptools.packages.find]
+include = ["neurochess*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
