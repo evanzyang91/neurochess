@@ -131,6 +131,32 @@ measurements of this code:
   matter of data volume, training time, and fixing whatever the arena
   matches expose.
 
+## Training on a Mac (Apple Silicon)
+
+PyTorch uses the Mac's GPU through the `mps` backend, and the scripts pick it
+automatically. It is slower than a desktop NVIDIA card, so start with the
+`small` preset and a slice of the data. This path has been checked on CPU and
+CUDA code paths only; treat the first run on `mps` as a test.
+
+```bash
+brew install zstd
+python scripts/bench.py --preset small     # speed check: positions/day and sims/s
+
+# first 30M evaluated positions, streamed so the full file never lands on disk
+curl -sL https://database.lichess.org/lichess_db_eval.jsonl.zst | zstd -dc \
+    | python scripts/prepare_evals.py - --out data/evals --max-positions 30000000
+mkdir -p data/val && mv data/evals/evals-00000.npz data/val/
+
+# caffeinate keeps the machine awake; stop any time and continue with --resume
+caffeinate -i python -m neurochess.train --data data/evals --val data/val \
+    --preset small --batch-size 512 --steps 150000 --workers 2 --out runs/small
+caffeinate -i python -m neurochess.train --data data/evals --val data/val \
+    --batch-size 512 --steps 150000 --workers 2 --out runs/small --resume runs/small/last.pt
+```
+
+Keep the laptop on power. If `bench.py` reports fewer than about 20M
+positions per day, a rented cloud GPU for a day or two is the better route.
+
 ## Play on Lichess
 
 The engine speaks UCI:
@@ -161,6 +187,7 @@ scripts/
   prepare_evals.py  Lichess evaluation database → shards
   prepare_pgn.py    Lichess PGN dumps → shards
   arena.py          matches vs Stockfish or another checkpoint
+  bench.py          training and search speed on this machine
   make_toy_pgn.py   toy data for smoke tests
   smoke_test.sh     end-to-end check
 ```

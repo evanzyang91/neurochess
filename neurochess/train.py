@@ -15,7 +15,8 @@ import time
 import torch
 
 from .data import make_loader
-from .model import PRESETS, ChessNet, ModelConfig, policy_loss, save_checkpoint, value_loss
+from .model import (PRESETS, ChessNet, ModelConfig, autocast, default_device, policy_loss,
+                    save_checkpoint, value_loss)
 
 
 def lr_at(step: int, base: float, warmup: int, total: int, floor: float = 0.02) -> float:
@@ -51,7 +52,7 @@ def evaluate(model: ChessNet, loader, device, amp_dtype, value_weight: float, ma
         if i >= max_batches:
             break
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+        with autocast(device, amp_dtype):
             _, stats = compute_losses(model, batch, value_weight)
         for k, v in stats.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -79,7 +80,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--clock-dropout", type=float, default=0.1)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--mix", type=int, default=4, help="shards held in memory per worker")
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", default=default_device())
     ap.add_argument("--no-amp", action="store_true")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=100)
@@ -161,7 +162,7 @@ def main(argv: list[str] | None = None) -> None:
         for g in opt.param_groups:
             g["lr"] = lr
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+        with autocast(device, amp_dtype):
             loss, stats = compute_losses(train_model, batch, args.value_weight)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()

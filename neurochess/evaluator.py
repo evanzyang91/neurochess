@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from .model import ChessNet, load_model
+from .model import ChessNet, autocast, default_device, load_model
 
 
 class Evaluator:
@@ -14,7 +14,7 @@ class Evaluator:
     def __init__(self, model: ChessNet, device: str | torch.device | None = None,
                  compile_model: bool = False):
         if device is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            device = default_device()
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
         self.amp_dtype = None
@@ -32,7 +32,7 @@ class Evaluator:
     def __call__(self, tokens: np.ndarray, meta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         t = torch.from_numpy(tokens).to(self.device)
         m = torch.from_numpy(meta).to(self.device)
-        with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp_dtype is not None):
+        with autocast(self.device, self.amp_dtype):
             policy, value = self._fwd(t, m)
         v = self.model.expected_value(value) * 2.0 - 1.0
         self.evals += len(tokens)

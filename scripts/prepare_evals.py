@@ -10,6 +10,11 @@ probability of the best line for the side to move.
 
     python scripts/prepare_evals.py lichess_db_eval.jsonl.zst --out data/evals
 
+Pass "-" to read decompressed JSON lines from stdin, which lets you take the
+first N positions without storing the whole download:
+    curl -sL https://database.lichess.org/lichess_db_eval.jsonl.zst | zstd -dc \
+        | python scripts/prepare_evals.py - --out data/evals --max-positions 30000000
+
 Use --num-workers/--worker to split the file across processes:
     for i in 0 1 2 3; do python scripts/prepare_evals.py f.zst --out data/evals \
         --num-workers 4 --worker $i & done
@@ -38,6 +43,8 @@ except ImportError:  # pragma: no cover
 
 
 def open_lines(path: str):
+    if path == "-":
+        return sys.stdin
     if path.endswith(".zst"):
         import zstandard
         fh = open(path, "rb")

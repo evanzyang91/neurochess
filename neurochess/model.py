@@ -13,6 +13,7 @@ instead of a scalar regression, which trains more stably on noisy targets.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import asdict, dataclass
 
@@ -152,7 +153,8 @@ class ChessNet(nn.Module):
         ep = F.one_hot(meta[:, 1].clamp(max=NO_EP), NO_EP + 1)[:, :NO_EP].to(x.dtype)
         x = x + ep.unsqueeze(-1) * self.ep_emb
         castling = meta[:, 0:1]
-        flags = torch.cat([(castling >> i) & 1 for i in range(4)], dim=1).to(x.dtype)
+        flags = torch.cat([torch.div(castling, 2 ** i, rounding_mode="floor") % 2 for i in range(4)],
+                          dim=1).to(x.dtype)
         clock = (meta[:, 2:3].to(x.dtype) / 100.0).clamp(max=1.0)
         x = x + self.global_proj(torch.cat([flags, clock], dim=1)).unsqueeze(1)
         return self.in_ln(x)
@@ -205,6 +207,21 @@ def policy_loss(logits: torch.Tensor, idx: torch.Tensor, prob: torch.Tensor) -> 
 def value_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     t = hl_gauss_targets(target, logits.shape[-1])
     return -(t * F.log_softmax(logits.float(), dim=-1)).sum(dim=1).mean()
+
+
+def default_device() -> str:
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"  # Apple Silicon GPU
+    return "cpu"
+
+
+def autocast(device: torch.device, dtype: torch.dtype | None):
+    """Mixed precision on CUDA; a no-op everywhere else."""
+    if dtype is None:
+        return contextlib.nullcontext()
+    return torch.autocast(device.type, dtype=dtype)
 
 
 def save_checkpoint(path: str, model: ChessNet, **extra) -> None:
