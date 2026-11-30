@@ -5,17 +5,20 @@ looks at the board and outputs a move distribution and a win probability; a
 batched Monte-Carlo tree search (PUCT) turns those into a move. There is no
 handcrafted evaluation and no alpha-beta search.
 
-**Status:** the full pipeline (data → training → search → UCI) is implemented
-and tested end to end on toy data. No trained weights are included: reaching a
-real rating needs a GPU training run, described below. Strength figures in
-this README are targets and estimates, not measurements.
+**Status:** it plays on Lichess as
+[neurochess_ezy](https://lichess.org/@/neurochess_ezy), rated 2600–2700 in
+rapid (2676 after 95 rated games, 30 Nov 2026). That is a 14.5M-parameter
+network trained on a MacBook (M4 Pro) for about 26 hours in total, with no
+cloud GPU. Trained weights are not in the repository; everything needed to
+reproduce them is described below.
 
 ## How it works
 
 ```
 Lichess data ──► shards ──► transformer (policy + value) ──► MCTS ──► UCI ──► lichess-bot
-                                   ▲                           │
-                                   └──── self-play shards ◄────┘   (optional fine-tuning)
+                   ▲               ▲                           │                    │
+                   │               └──── self-play shards ◄────┘   (optional)       │
+                   └──── targeted positions ◄──── game analysis ◄───────────────────┘
 ```
 
 **Network** (`neurochess/model.py`): encoder-only transformer, one token per
@@ -61,7 +64,7 @@ lower ceiling for the same compute.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest                     # 11 tests, a few seconds on CPU
+pytest                     # a few seconds on CPU
 bash scripts/smoke_test.sh # toy end-to-end run, about two minutes on CPU
 ```
 
@@ -112,31 +115,42 @@ bash scripts/smoke_test.sh # toy end-to-end run, about two minutes on CPU
 | Preset | Parameters | Use |
 | --- | --- | --- |
 | `tiny` | 0.6M | tests and CPU smoke runs |
-| `small` | 15M | first real run; fine with ~50M positions |
+| `small` | 14.5M | the network that plays on Lichess; fine with ~50M positions |
 | `base` | 32M | recommended on a single 24 GB GPU with 100M+ positions |
 | `large` | 58M | only worth it with several hundred million positions |
 
-### What strength to expect
+## Strength
 
-These are estimates from published results on similar systems, not
-measurements of this code:
+Measured, with the `small` preset:
 
-- Policy and value quality scale with both model and data size; small models
-  on little data plateau early.
-- A supervised network of the `small`/`base` size trained on 100M+ evaluated
-  positions should play around strong-club to master level from the policy
-  alone, and search adds several hundred Elo on top at rapid time controls.
-- That makes 2000+ a realistic first milestone and 2300–2500 a reasonable
-  target for `base` with a full training run. Getting there is mostly a
-  matter of data volume, training time, and fixing whatever the arena
-  matches expose.
+| Opponent | Result | Notes |
+| --- | --- | --- |
+| Lichess rapid pool, as [neurochess_ezy](https://lichess.org/@/neurochess_ezy) | rated 2600–2700 (2676 after 95 games) | the real measurement |
+| Stockfish capped at 2000, 1 s per move | +19 =1 −0 | |
+| Stockfish capped at 2600, 1 s per move | +20 =0 −0 | says little: the cap weakens Stockfish with occasional large blunders, which this engine punishes |
+| Stockfish at full strength, 1 s per move | +0 =0 −6 | |
+
+The Lichess rating was earned almost entirely against other bots, and Lichess
+ratings run higher than over-the-board ones.
+
+How the playing network was trained, all on the Lichess evaluation database:
+
+| Run | Positions | Steps (batch 512) | Time on an M4 Pro |
+| --- | --- | --- | --- |
+| `runs/small`: from scratch | 30M | 150,000 | about 18 hours |
+| `runs/small-ft`: fine-tune on simplified positions | 9M new | 16,000 | about 2 hours |
+| `runs/small-v2`: longer run weighted toward simplified positions | 24M new | 52,100 | about 6 hours |
+
+On held-out positions the final network picks Stockfish's first move a little
+over half the time. The `base` and `large` presets have not been trained.
 
 ## Training on a Mac (Apple Silicon)
 
 PyTorch uses the Mac's GPU through the `mps` backend, and the scripts pick it
 automatically. It is slower than a desktop NVIDIA card, so start with the
-`small` preset and a slice of the data. This path has been checked on CPU and
-CUDA code paths only; treat the first run on `mps` as a test.
+`small` preset and a slice of the data. This is how the network that plays on
+Lichess was trained: the first run below, then the two fine-tuning runs in
+the next section.
 
 ```bash
 brew install zstd
@@ -157,7 +171,36 @@ caffeinate -i python -m neurochess.train --data data/evals --val data/val \
 Keep the laptop on power. If `bench.py` reports fewer than about 20M
 positions per day, a rented cloud GPU for a day or two is the better route.
 
+## Analyse games and fine-tune
+
+Once the engine has played some games, measure where it loses points and
+train on more of those positions.
+
+```bash
+# replay saved games with Stockfish: points lost per move, by phase, clock and position type
+python scripts/analyze_games.py ../lichess-bot/game_records
+
+# compare checkpoints on held-out shards: top-move accuracy and value error
+python scripts/eval_checkpoint.py --weights runs/small/last.pt runs/small-v2/last.pt \
+    --data data/val data/val_end
+
+bash scripts/finetune_endgames.sh   # about 2 hours: simplified positions plus general ones
+bash scripts/train_overnight.sh     # about 7 hours: a longer run on positions not used before
+```
+
+Analysis of the first 48 Lichess games showed few outright blunders (11
+errors of 10+ win-probability points in 3,207 moves) and every winning
+position converted. The losses were slow ones against opponents rated 2600
+and up, with about 70% of the ground given away in simplified positions (six
+or fewer knights, bishops, rooks and queens). Both fine-tuning scripts
+therefore draw extra positions of that kind, using
+`prepare_evals.py --max-pieces 6`, mixed with general positions so the rest
+is not forgotten. `--skip-lines` and `--min-pieces` keep each run on
+positions the earlier ones never saw.
+
 ## Play on Lichess
+
+The bot is [neurochess_ezy](https://lichess.org/@/neurochess_ezy).
 
 The engine speaks UCI:
 
@@ -188,12 +231,20 @@ scripts/
   prepare_pgn.py    Lichess PGN dumps → shards
   arena.py          matches vs Stockfish or another checkpoint
   bench.py          training and search speed on this machine
+  analyze_games.py      where the bot loses points in its recorded games
+  eval_checkpoint.py    score checkpoints on held-out shards
+  finetune_endgames.sh  fine-tune on simplified positions
+  train_overnight.sh    longer run on fresh positions, weighted the same way
   make_toy_pgn.py   toy data for smoke tests
   smoke_test.sh     end-to-end check
 ```
 
 ## Known limits and next steps
 
+- It scores well below 50% against opponents rated 2600 and up, losing level
+  games slowly in simplified positions rather than by blundering.
+- Only 63M of the roughly 418M positions in the evaluation database have been
+  used, and only the `small` preset has been trained.
 - The tree search is Python: about 3,000 simulations per second before network
   cost on a laptop-class CPU. Enough for rapid, but a C++ or Rust search core
   is the obvious speed-up.
