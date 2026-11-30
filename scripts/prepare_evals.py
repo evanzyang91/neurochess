@@ -10,10 +10,13 @@ probability of the best line for the side to move.
 
     python scripts/prepare_evals.py lichess_db_eval.jsonl.zst --out data/evals
 
-Pass "-" to read decompressed JSON lines from stdin, which lets you take the
+Pass "-" to read from stdin (compressed or not), which lets you take the
 first N positions without storing the whole download:
-    curl -sL https://database.lichess.org/lichess_db_eval.jsonl.zst | zstd -dc \
+    curl -sL https://database.lichess.org/lichess_db_eval.jsonl.zst \\
         | python scripts/prepare_evals.py - --out data/evals --max-positions 30000000
+
+--max-pieces keeps only simplified positions, for targeted fine-tuning:
+    ... | python scripts/prepare_evals.py - --out data/endgames --max-pieces 6
 
 Use --num-workers/--worker to split the file across processes:
     for i in 0 1 2 3; do python scripts/prepare_evals.py f.zst --out data/evals \
@@ -42,15 +45,35 @@ except ImportError:  # pragma: no cover
     loads = json.loads
 
 
+def _zstd_text(raw):
+    # The Lichess dumps are many zstd frames back to back, with skippable
+    # frames in between, so the reader must not stop at the first frame end.
+    import zstandard
+    reader = zstandard.ZstdDecompressor(max_window_size=2 ** 31).stream_reader(raw, read_across_frames=True)
+    return io.TextIOWrapper(reader, encoding="utf-8")
+
+
 def open_lines(path: str):
     if path == "-":
-        return sys.stdin
+        raw = sys.stdin.buffer
+        # JSON lines start with "{"; anything else is the compressed stream piped from curl.
+        if raw.peek(1)[:1] != b"{":
+            return _zstd_text(raw)
+        return io.TextIOWrapper(raw, encoding="utf-8")
     if path.endswith(".zst"):
-        import zstandard
-        fh = open(path, "rb")
-        reader = zstandard.ZstdDecompressor(max_window_size=2 ** 31).stream_reader(fh)
-        return io.TextIOWrapper(reader, encoding="utf-8")
+        return _zstd_text(open(path, "rb"))
     return open(path, encoding="utf-8")
+
+
+def quick_piece_count(line: str) -> int | None:
+    """Knights, bishops, rooks and queens on the board, read straight from the
+    FEN text so that filtered-out lines never need a JSON parse."""
+    i = line.find('"fen"')
+    if i < 0:
+        return None
+    i = line.find('"', i + 5) + 1  # opening quote of the value, whatever the spacing
+    j = line.find(" ", i)
+    return sum(line.count(c, i, j) for c in "nbrqNBRQ")
 
 
 def record_to_example(rec: dict, min_depth: int, temperature: float, white_pov: bool, max_k: int):
@@ -114,6 +137,13 @@ def main() -> None:
                     help="treat scores as side-to-move relative (default: White's point of view, "
                          "as Lichess stores them). Check with --sanity on a few lines if unsure.")
     ap.add_argument("--max-positions", type=int, default=0)
+    ap.add_argument("--skip-lines", type=int, default=0,
+                    help="ignore this many lines at the start of the file (already used by an earlier run)")
+    ap.add_argument("--min-pieces", type=int, default=-1,
+                    help="keep only positions with at least this many knights, bishops, rooks and queens")
+    ap.add_argument("--max-pieces", type=int, default=-1,
+                    help="keep only positions with at most this many knights, bishops, rooks and "
+                         "queens in total (6 matches the analysis script's endgame phase)")
     ap.add_argument("--num-workers", type=int, default=1)
     ap.add_argument("--worker", type=int, default=0)
     ap.add_argument("--shard-size", type=int, default=1 << 19)
@@ -125,8 +155,12 @@ def main() -> None:
     t0 = time.time()
     n = 0
     for lineno, line in enumerate(open_lines(args.input)):
-        if lineno % args.num_workers != args.worker:
+        if lineno < args.skip_lines or lineno % args.num_workers != args.worker:
             continue
+        if args.max_pieces >= 0 or args.min_pieces >= 0:
+            count = quick_piece_count(line)
+            if count is None or count < args.min_pieces or (0 <= args.max_pieces < count):
+                continue
         ex = record_to_example(loads(line), args.min_depth, args.temperature, not args.stm_pov, args.max_k)
         if ex is None:
             continue
@@ -141,7 +175,7 @@ def main() -> None:
         writer.add(tokens, meta, idxs, probs, value)
         n += 1
         if n % 1_000_000 == 0:
-            print(f"{n:,} positions ({time.time() - t0:.0f}s)", flush=True)
+            print(f"{n:,} positions from {lineno + 1:,} lines ({time.time() - t0:.0f}s)", flush=True)
         if args.max_positions and n >= args.max_positions:
             break
     if writer:
